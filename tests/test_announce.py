@@ -87,7 +87,8 @@ def test_one_post_then_edits_then_ended(tmp_path):
     posts = [c for c in calls if c[0] == "POST"]
     assert len(posts) == 1 and posts[0][1] == HOOK + "?wait=true"
     assert posts[0][2].splitlines() == ["🟢 **Tactical night is live**", "3 in voice now · server 12/100 (seed goal: 20)",
-                                        f"Hop in: <#{A1}>", f"Scheduled <t:{int(at(2026, 10, 17, 10, 0))}:t> · info: <https://example.org/tactical/>"]
+                                        f"Hop in: <#{A1}>", f"Scheduled <t:{int(at(2026, 10, 17, 10, 0))}:t>",
+                                        "Event details: <https://example.org/tactical/>"]
     assert any(c[0] == "PATCH" and "5 in voice now" in c[2] and f"<#{A2}>" in c[2] for c in calls)  # busier channel
     ended = calls[-1][2]
     assert calls[-1][0] == "PATCH" and "session ended" in ended and "Peak 5 in voice" in ended and "Next: <t:" in ended
@@ -240,3 +241,26 @@ def test_schedule_event_can_be_renamed_and_check_says_where(tmp_path, capsys):
         sys.argv = ["x"]
     out = capsys.readouterr().out
     assert "sat/sun/mon/tue/wed/thu 18:15, sat 10:00 (America/Los_Angeles)" in out and "(tactical)" in out
+
+
+def test_hands_over_to_questersboard(tmp_path):
+    """1.3: a group QuestersBoard counts is skipped; a post already live for it is ended once."""
+    s = Sim(tmp_path)
+
+    def people(t):
+        wd, h = hours(t)
+        return [A1, A1, A2] if wd == 5 and 9.8 <= h < 11 else []
+    calls = s.run(at(2026, 10, 17, 9, 50), 20, people)
+    assert sum(1 for c in calls if c[0] == "POST") == 1            # live here first
+    t = at(2026, 10, 17, 10, 10)
+    doc = dict(s.prev)
+    doc["groups"] = dict(doc["groups"])
+    doc["groups"]["tactical"] = dict(doc["groups"]["tactical"], counted_by="questersboard")
+    s.voice.write_text(json.dumps(doc))
+    before = len(calls)
+    assert s.m.run(now=t) == 0
+    new = s.calls[before:]
+    assert len(new) == 1 and new[0][0] == "PATCH" and "session ended" in new[0][2]
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert any(v.get("handed_over") for v in state.values())
+    assert s.m.run(now=t + 60) == 0 and len(s.calls) == before + 1   # nothing more: QuestersBoard has it

@@ -19,11 +19,18 @@ Settings (environment, see /etc/discord-voice-live/voice.env):
                       voice.json are kept and the problem is logged.
   VOICE_OUT           output file (default /var/www/html/live/voice.json)
   VOICE_GRACE_SECONDS gap that still counts as one session (default 600 = 10 min)
+  VOICE_DEFER         optional "name=https://.../voice.json;name=..." (1.3): groups another counter
+                      owns, such as QuestersBoard's /<game>/quester/voice.json. While that document
+                      says "counted_by": "questersboard" and is fresh, its counts for the group are
+                      passed on here (with "counted_by") and this script doesn't count the group
+                      itself, so there is only one counter per group. If it stops answering, the
+                      group shows no count for VOICE_DEFER_HOLD_SECONDS (default 900), then this
+                      script counts the group again from its VOICE_GROUPS or schedule channels.
 """
 import calendar, json, os, re, sys, tempfile, time, urllib.request, urllib.error
 
 MAX_BYTES = 1_000_000
-UA = "discord-voice-live/1.2 (+https://github.com/iServeData/discord_voice_live)"
+UA = "discord-voice-live/1.3 (+https://github.com/iServeData/discord_voice_live)"
 SNOWFLAKE = re.compile(r"^\d{17,20}$")
 NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
@@ -75,6 +82,79 @@ def schedule_groups(path):
     return groups
 
 
+COUNTED_BY = "questersboard"
+DEFER_FRESH = 300          # the other counter's reading must be this recent (seconds)
+
+
+def parse_defer(spec):
+    """{group: url} from VOICE_DEFER."""
+    out = {}
+    for part in (spec or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, url = part.partition("=")
+        name, url = name.strip(), url.strip()
+        local = url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not NAME.match(name) or not (url.startswith("https://") or local) or " " in url:
+            raise ValueError("bad VOICE_DEFER entry: %r" % part)
+        out[name] = url
+    return out
+
+
+def fetch_doc(url, timeout=5):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("response too large")
+    return json.loads(raw.decode("utf-8"))
+
+
+def deferred_group(remote, name, now):
+    """The group from the other counter's document, or None unless it is version 1, counted by
+    QuestersBoard, read fine and fresh."""
+    if not isinstance(remote, dict) or remote.get("version") != 1 or remote.get("counted_by") != COUNTED_BY:
+        return None
+    if remote.get("source_ok") is not True:
+        return None
+    obs = parse_iso(remote.get("observed_at") or "")
+    if obs is None or abs(now - obs) > DEFER_FRESH:
+        return None
+    g = (remote.get("groups") or {}).get(name)
+    if not isinstance(g, dict) or g.get("counted_by") != COUNTED_BY or not isinstance(g.get("count"), int):
+        return None
+    chans = g.get("channels") if isinstance(g.get("channels"), dict) else {}
+    chans = {str(c): int(v) for c, v in chans.items() if SNOWFLAKE.match(str(c)) and isinstance(v, int)}
+    return {"listed": bool(g.get("listed")), "count": int(g["count"]), "channels": chans,
+            "occupied_since": g.get("occupied_since"), "last_occupied_at": g.get("last_occupied_at"),
+            "observed_at": iso(obs)}
+
+
+def apply_defer(doc, defer, fetched, prev, now, hold):
+    """Replace each deferred group with the other counter's reading. When it hasn't answered for
+    longer than `hold`, a group this script also counts keeps its own count; one it doesn't count
+    shows no count."""
+    prev_groups = prev.get("groups") if isinstance(prev.get("groups"), dict) else {}
+    for name in defer:
+        pg = prev_groups.get(name) or {}
+        g = deferred_group(fetched.get(name), name, now)
+        if g is not None:
+            doc["groups"][name] = dict(g, counted_by=COUNTED_BY, deferred_at=iso(now))
+            continue
+        ok_at = parse_iso(pg.get("deferred_at") or "")
+        if ok_at is not None and now - ok_at <= hold:
+            doc["groups"][name] = {"listed": bool(pg.get("listed")), "count": None, "channels": {},
+                                   "occupied_since": pg.get("occupied_since"),
+                                   "last_occupied_at": pg.get("last_occupied_at"),
+                                   "counted_by": COUNTED_BY, "deferred_at": pg.get("deferred_at")}
+        elif name not in doc["groups"]:
+            doc["groups"][name] = {"listed": False, "count": None, "channels": {},
+                                   "occupied_since": pg.get("occupied_since"),
+                                   "last_occupied_at": pg.get("last_occupied_at")}
+    return doc
+
+
 def load_settings(env):
     """(guild, groups) from the environment and, if set, VOICE_SCHEDULE_FILE."""
     guild = env.get("VOICE_GUILD_ID", "").strip()
@@ -88,8 +168,8 @@ def load_settings(env):
             raise ValueError("group(s) %s are in VOICE_GROUPS and in %s; keep each in one place"
                              % (", ".join(both), path))
         groups.update(s_groups)
-    if not groups:
-        raise ValueError("no voice groups: set VOICE_GROUPS or VOICE_SCHEDULE_FILE")
+    if not groups and not env.get("VOICE_DEFER", "").strip():
+        raise ValueError("no voice groups: set VOICE_GROUPS, VOICE_SCHEDULE_FILE or VOICE_DEFER")
     return guild, groups
 
 
@@ -192,15 +272,42 @@ def main():
         print("VOICE_GUILD_ID missing or invalid", file=sys.stderr)
         return 2
     grace = float(os.environ.get("VOICE_GRACE_SECONDS", "600"))
-    now = time.time()
     try:
-        widget = fetch_widget(guild)
-    except (urllib.error.URLError, ValueError, OSError, json.JSONDecodeError) as e:
-        print("widget fetch failed: %s" % type(e).__name__, file=sys.stderr)
-        widget = None
-    doc = compute(groups, widget, prev, now, grace)
+        defer = parse_defer(os.environ.get("VOICE_DEFER", ""))
+    except ValueError as e:
+        print("settings problem: %s" % e, file=sys.stderr)
+        return 2
+    hold = float(os.environ.get("VOICE_DEFER_HOLD_SECONDS", "900"))
+    now = time.time()
+    fetched = {}
+    for name, url in defer.items():
+        try:
+            fetched[name] = fetch_doc(url)
+        except (urllib.error.URLError, ValueError, OSError, json.JSONDecodeError) as e:
+            print("%s: counter at %s didn't answer: %s" % (name, url, type(e).__name__), file=sys.stderr)
+    # Groups another counter owns aren't counted here while it answers (one counter per group).
+    prev_groups = prev.get("groups") if isinstance(prev.get("groups"), dict) else {}
+    own = {}
+    for n, c in groups.items():
+        pg = prev_groups.get(n) or {}
+        ok_at = parse_iso(pg.get("deferred_at") or "")
+        if n in defer and (deferred_group(fetched.get(n), n, now) is not None
+                           or (ok_at is not None and now - ok_at <= hold)):
+            continue
+        own[n] = c
+    widget = None
+    if own:
+        try:
+            widget = fetch_widget(guild)
+        except (urllib.error.URLError, ValueError, OSError, json.JSONDecodeError) as e:
+            print("widget fetch failed: %s" % type(e).__name__, file=sys.stderr)
+    doc = compute(own, widget, prev, now, grace) if own else {
+        "version": 1, "checked_at": iso(now), "grace_seconds": int(grace), "groups": {},
+        "source_ok": True, "observed_at": iso(now)}
+    apply_defer(doc, defer, fetched, prev, now, hold)
     write_atomic(out_path, doc)
-    summary = ", ".join("%s=%s%s" % (n, g["count"], "" if g["listed"] else "(not listed)")
+    summary = ", ".join("%s=%s%s%s" % (n, g["count"], "" if g["listed"] else "(not listed)",
+                                       " (counted by %s)" % g["counted_by"] if g.get("counted_by") else "")
                         for n, g in doc["groups"].items())
     print(("ok " if doc["source_ok"] else "SOURCE UNAVAILABLE ") + summary)
     return 0

@@ -7,6 +7,10 @@ Reads the head counts written by discord_voice_live.py (voice.json) and, optiona
 WARDOGS status.json for the server's player count. It only announces from real voice data:
 if the voice data is missing or old it stays quiet, so it never announces an empty session.
 
+A group that QuestersBoard counts (its voice.json entry says "counted_by": "questersboard", see
+VOICE_DEFER in discord_voice_live.py) is QuestersBoard's to announce, so it is skipped here; a live
+post already up for it is edited to "ended" once, so two posts never run side by side.
+
 One post per session. While live it edits the post with the current head count (at most every
 UPDATE_MIN minutes). When the session ends it edits the post to "ended" with the peak count
 and the next start time. Edits never ping anyone.
@@ -35,7 +39,7 @@ DAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 SNOWFLAKE = re.compile(r"^\d{17,20}$")
 HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-UA = "voice-live-announce/1.2 (+https://github.com/iServeData/discord_voice_live)"
+UA = "voice-live-announce/1.3 (+https://github.com/iServeData/discord_voice_live)"
 
 ENV = os.environ.get
 WEBHOOK = ENV("WEBHOOK_URL", "").strip()
@@ -184,6 +188,12 @@ def group_data(voice, name, now):
             "since": ts(g.get("occupied_since")), "last": ts(g.get("last_occupied_at"))}
 
 
+def counted_elsewhere(voice, name):
+    """True when another counter (QuestersBoard) owns this group and announces it itself."""
+    g = (voice.get("groups") or {}).get(name) if isinstance(voice, dict) else None
+    return isinstance(g, dict) and g.get("counted_by") == "questersboard"
+
+
 def server_players(path, now):
     """'12/100' from a WARDOGS status.json, or None when missing or old."""
     d = load_json(path) if path else None
@@ -258,7 +268,9 @@ def live_text(ev, g, players, start, ping):
     ch = best_channel(ev, g)
     if ch:
         lines.append(f"Hop in: <#{ch}>")
-    lines.append(f"Scheduled <t:{int(start)}:t>" + (f" · info: <{ev['url']}>" if ev["url"] else ""))
+    lines.append(f"Scheduled <t:{int(start)}:t>")
+    if ev["url"]:
+        lines.append(f"Event details: <{ev['url']}>")
     return "\n".join(lines)
 
 
@@ -268,7 +280,7 @@ def ended_text(ev, st, nxt):
     if nxt:
         lines.append(f"Next: <t:{int(nxt)}:F> (<t:{int(nxt)}:R>)")
     if ev["url"]:
-        lines.append(f"Info: <{ev['url']}>")
+        lines.append(f"Event details: <{ev['url']}>")
     return "\n".join(lines)
 
 
@@ -350,6 +362,22 @@ def run(now=None):
 
     for name, ev in events.items():
         hook = hook_for(ev)
+        if counted_elsewhere(voice, ev["group"]):
+            # QuestersBoard counts and announces this group: hand over, ending any post still live here.
+            occ = occurrences(ev, now, tz)
+            for skey, st in state.items():
+                if st.get("group") != name or st.get("status") != "live":
+                    continue
+                nxt = next((s for s, _ in occ if s > now), None)
+                try:
+                    edit(st["msg"], ended_text(ev, st, nxt), hook)
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    log(f"{skey}: end edit failed ({e}); will retry next run")
+                    continue
+                st.update(status="ended", ended_at=now, handed_over=True)
+                log(f"{skey}: ended; {ev['group']} is counted by QuestersBoard now")
+                changed = True
+            continue
         g = group_data(voice, ev["group"], now)
         players = server_players(ev["status_file"], now) if ev["status_file"] else None
         occ = occurrences(ev, now, tz)

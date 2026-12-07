@@ -89,3 +89,77 @@ def test_broken_schedule_file_keeps_last_groups(tmp_path, monkeypatch, capsys):
     doc = json.loads(out.read_text())
     assert doc["groups"]["seeds"]["count"] == 1 and set(doc["groups"]["seeds"]["channels"]) == {A, B}
     assert "using the groups from the last voice.json" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ 1.3 VOICE_DEFER
+QB = {"version": 1, "counted_by": "questersboard", "source_ok": True, "observed_at": v.iso(T0),
+      "groups": {"tactical": {"listed": True, "count": 4, "channels": {"000000000000000021": 4},
+                              "occupied_since": v.iso(T0 - 600), "last_occupied_at": v.iso(T0),
+                              "counted_by": "questersboard"}}}
+
+
+def test_parse_defer():
+    assert v.parse_defer("bar=https://community.example.org/bar/quester/voice.json") == {
+        "bar": "https://community.example.org/bar/quester/voice.json"}
+    for bad in ("bar=http://community.example.org/x", "Bad=https://x.example.org", "bar"):
+        try:
+            v.parse_defer(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_deferred_group_is_relayed_not_counted():
+    d = v.compute({"friday": G["friday"]}, w("000000000000000011"), {}, T0, 600)
+    v.apply_defer(d, {"tactical": "https://x"}, {"tactical": QB}, {}, T0, 900)
+    g = d["groups"]["tactical"]
+    assert g["count"] == 4 and g["counted_by"] == "questersboard" and g["deferred_at"] == v.iso(T0)
+    assert g["occupied_since"] == v.iso(T0 - 600) and d["groups"]["friday"]["count"] == 1
+
+
+def test_only_a_fresh_questersboard_document_counts():
+    assert v.deferred_group(QB, "tactical", T0) is not None
+    assert v.deferred_group(dict(QB, counted_by=None), "tactical", T0) is None
+    assert v.deferred_group(dict(QB, source_ok=False), "tactical", T0) is None
+    assert v.deferred_group(QB, "tactical", T0 + 301) is None               # stale
+    assert v.deferred_group(QB, "friday", T0) is None
+
+
+def test_hold_then_fall_back_to_counting():
+    d1 = {"version": 1, "groups": {}}
+    v.apply_defer(d1, {"tactical": "https://x"}, {"tactical": QB}, {}, T0, 900)
+    d2 = v.compute({"friday": G["friday"]}, w(), d1, T0 + 600, 600)          # counter quiet 10 min: hold
+    v.apply_defer(d2, {"tactical": "https://x"}, {}, d1, T0 + 600, 900)
+    assert d2["groups"]["tactical"]["count"] is None and d2["groups"]["tactical"]["counted_by"] == "questersboard"
+    d3 = v.compute(G, w("000000000000000021"), d2, T0 + 1000, 600)          # past the hold: count it here
+    v.apply_defer(d3, {"tactical": "https://x"}, {}, d2, T0 + 1000, 900)
+    assert d3["groups"]["tactical"]["count"] == 1 and "counted_by" not in d3["groups"]["tactical"]
+    d4 = {"version": 1, "groups": {}}                                        # not counted here at all
+    v.apply_defer(d4, {"tactical": "https://x"}, {}, d2, T0 + 1000, 900)
+    assert d4["groups"]["tactical"] == {"listed": False, "count": None, "channels": {},
+                                        "occupied_since": d2["groups"]["tactical"]["occupied_since"],
+                                        "last_occupied_at": d2["groups"]["tactical"]["last_occupied_at"]}
+
+
+def test_main_skips_counting_a_deferred_group(tmp_path, monkeypatch):
+    out = tmp_path / "voice.json"
+    monkeypatch.setenv("VOICE_OUT", str(out))
+    monkeypatch.setenv("VOICE_GUILD_ID", "000000000000000001")
+    monkeypatch.setenv("VOICE_GROUPS", "friday=000000000000000011;tactical=000000000000000021")
+    monkeypatch.setenv("VOICE_DEFER", "tactical=https://community.example.org/fixture/quester/voice.json")
+    monkeypatch.delenv("VOICE_SCHEDULE_FILE", raising=False)
+    monkeypatch.setattr(v.time, "time", lambda: T0)
+    monkeypatch.setattr(v, "fetch_widget", lambda g: w("000000000000000011", "000000000000000021"))
+    monkeypatch.setattr(v, "fetch_doc", lambda url: QB)
+    assert v.main() == 0
+    d = json.loads(out.read_text())
+    assert d["groups"]["tactical"]["count"] == 4 and d["groups"]["tactical"]["counted_by"] == "questersboard"
+    assert d["groups"]["friday"]["count"] == 1
+
+    def down(url):
+        raise OSError("fixture: not answering")
+    monkeypatch.setattr(v, "fetch_doc", down)
+    monkeypatch.setattr(v.time, "time", lambda: T0 + 1000)                  # past the 900 s hold
+    assert v.main() == 0
+    d = json.loads(out.read_text())
+    assert d["groups"]["tactical"]["count"] == 1 and "counted_by" not in d["groups"]["tactical"]

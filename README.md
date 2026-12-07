@@ -60,6 +60,17 @@ Instead of `VOICE_GROUPS`, the groups can come from a shared schedule file with
 `VOICE_SCHEDULE_FILE` (see "Shared schedule file" below). A group's count is the total of its channels. People can leave and come back within `VOICE_GRACE_SECONDS`
 without starting a new session. Copy IDs with Discord's Developer Mode (right-click → Copy ID).
 
+To let another counter own a group (QuestersBoard 2.15.4 and later), name it in `VOICE_DEFER`:
+
+```
+VOICE_DEFER=bar=https://community.example.org/bar/quester/voice.json
+```
+
+While that document is fresh and says `"counted_by": "questersboard"`, the group's counts are passed on and
+not counted here; the announcer leaves the group to QuestersBoard. If it stops answering, the group shows no
+count for `VOICE_DEFER_HOLD_SECONDS` (900), then this collector counts the group again from its own
+channels, if it has any. Only one counter announces a group at a time.
+
 The output format is described in [docs/voice_json.md](docs/voice_json.md).
 
 ## Events (`events.json`)

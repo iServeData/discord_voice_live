@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-07)
 
+- One counter per group: `VOICE_DEFER` names groups another counter owns (QuestersBoard's
+  `/<game>/quester/voice.json`). While it answers with `"counted_by": "questersboard"`, the collector
+  passes its counts on with `counted_by` and the group's own `observed_at`, and doesn't read the widget
+  for that group. Quiet longer than `VOICE_DEFER_HOLD_SECONDS` (900), the group is counted here again.
+- The announcer skips a group with `counted_by` (QuestersBoard posts its own kick-off notices) and edits a
+  post still live for it to "ended" once.
+- Posts read "Event details:" with the event's link on its own line, instead of "info:" and "Info:".
 - CONTRIBUTING.md: how to run the tests and what must never be committed.
 
 ## 1.2.0 (2026-10-23)
